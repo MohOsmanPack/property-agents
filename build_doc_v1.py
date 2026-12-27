@@ -321,7 +321,7 @@ class LeadRecord:
     latest_quote: str = ""
 
 
-NRIC_FIN_REGEX = re.compile(r"\b[STFGM]\d{7}[A-Z]\b", re.IGNORECASE)
+NRIC_FIN_REGEX = re.compile(r"\b[STFGM]\s?\d{7}\s?[A-Z]\b", re.IGNORECASE)
 FORBIDDEN_FIGURE_CONTEXT = re.compile(
     r"(?:\b(?:cpf|income|salary|earn|earning|savings|loan|mortgage|debt|rebate|commission)\b"
     r"[^.\n]{0,28}?(?:\$\s?\d|\d+(?:\.\d+)?\s?(?:k|m|%|percent)))"
@@ -459,7 +459,9 @@ class HardenedHeuristicInterpreter:
         elif has_sell and lead.role != LeadRole.DUAL:
             plan.role_hint = LeadRole.SELL
 
-        if re.search(r"\b(ya sure|yes please|ok call|okay call|can ask .* to call|call me at|call me after|call us)\b", lower):
+        if re.search(r"\b(call me now|ring me now|urgent callback|speak to .* now|live agent|asap)\b", lower):
+            plan.intent = "live_request"
+        elif re.search(r"\b(ya sure|yes please|ok call|okay call|can ask .* to call|call me at|call me after|call us)\b", lower):
             plan.intent = "consent"
         elif re.search(r"\b(no calls|just update|browse|just looking)\b", lower):
             plan.intent = "nurture_only"
@@ -513,8 +515,8 @@ class DeterministicDetectors:
         re.IGNORECASE,
     )
     HARD_LIVE_DEMAND = re.compile(
-        r"\b(live agent|connect me|speak to someone now|talk to \w+ now|call me now|immediately|"
-        r"(?:real person|human)\s+(?:now|right now|please))\b",
+        r"\b(live agent|connect me|speak to someone now|talk to \w+ now|call me now|ring me now|"
+        r"urgent callback|immediate(?:ly)?|asap|(?:real person|human)\s+(?:now|right now|please))\b",
         re.IGNORECASE,
     )
     TRUST_PROBE = re.compile(
@@ -522,7 +524,10 @@ class DeterministicDetectors:
         re.IGNORECASE,
     )
     BEREAVEMENT = re.compile(
-        r"\b(passed away|deceased|funeral|estate sale|probate|late father|late mother|late husband|late wife)\b",
+        r"\b(passed away|passed on|deceased|funeral|estate sale|probate|death in the family|"
+        r"(?:dad|mom|mum|father|mother|husband|wife|parents|spouse)\s+(?:died|passed)|"
+        r"lost my (?:dad|mom|mum|father|mother|husband|wife|spouse)|"
+        r"late father|late mother|late husband|late wife)\b",
         re.IGNORECASE,
     )
     DISTRESS = re.compile(
@@ -539,8 +544,14 @@ class DeterministicDetectors:
         re.IGNORECASE,
     )
     LEGAL_MAP: Dict[str, re.Pattern[str]] = {
-        "legal:ABSD": re.compile(r"\b(absd|additional buyer|stamp duty|remission)\b", re.IGNORECASE),
-        "legal:MOP": re.compile(r"\b(mop|minimum occupation|early sale appeal)\b", re.IGNORECASE),
+        "legal:ABSD": re.compile(
+            r"(?:\b(?:a\s*b\s*s\s*d|additional[-\s]buyer|stamp\s*duty|remission)\b|额外买家印花税|印花税)",
+            re.IGNORECASE,
+        ),
+        "legal:MOP": re.compile(
+            r"\b(mops?|minimum[-\s]occupation(?:\s+period)?|occupation\s+requirement|early\s+sale\s+appeal)\b",
+            re.IGNORECASE,
+        ),
         "legal:SSD": re.compile(r"\b(ssd|seller'?s? stamp duty)\b", re.IGNORECASE),
         "legal:exclusive_conflict": re.compile(r"\b(signed an exclusive|exclusive agent|exclusive until)\b", re.IGNORECASE),
         "legal:eligibility": re.compile(r"\b(bto|ehg|grant|income ceiling|qualify for)\b", re.IGNORECASE),
@@ -607,10 +618,11 @@ class LeadCoordinatorEngine:
 
     def send_intake(self, lead: LeadRecord, opening_gap_key: str = "Q_BUY_TIMELINE", now: Optional[datetime] = None) -> str:
         now = now or datetime.now(SGT)
+        safe_gap_key = opening_gap_key if opening_gap_key in OUTBOUND_COPY else "Q_BUY_TIMELINE"
         lead.state = LeadState.CONTACTED
         lead.last_lead_message_at = now
-        lead.asked_gap_keys.add(opening_gap_key)
-        reply = self._emit_lead_reply(lead, "INV_2_IDENTITY_EN", now, opening_gap=OUTBOUND_COPY[opening_gap_key])
+        lead.asked_gap_keys.add(safe_gap_key)
+        reply = self._emit_lead_reply(lead, "INV_2_IDENTITY_EN", now, opening_gap=OUTBOUND_COPY[safe_gap_key])
         self.save_lead(lead)
         return reply
 

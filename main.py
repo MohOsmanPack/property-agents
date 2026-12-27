@@ -248,24 +248,40 @@ worker = EscalationAndNurtureWorker(
 )
 
 
+_lead_locks: Dict[str, asyncio.Lock] = {}
+
+
+def _get_lead_lock(lead_id: str) -> asyncio.Lock:
+    lock = _lead_locks.get(lead_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _lead_locks[lead_id] = lock
+    return lock
+
+
 async def clock_loop(stop_event: asyncio.Event) -> None:
     logger.info("60-second EscalationAndNurtureWorker clock loop started.")
     while not stop_event.is_set():
         now = datetime.now(SGT)
         try:
             active_leads = store.list_active_clock_leads()
-            for lead in active_leads:
-                events = worker.tick(lead, now=now)
-                if events:
-                    logger.info("Clock tick [%s]: %s", lead.lead_id, events)
-                    store.append_audit(
-                        lead_id=lead.lead_id,
-                        event_type="CLOCK_EVENTS",
-                        state_after=lead.state.value,
-                        flags=lead.flags,
-                        detail={"events": events},
-                        now=now,
-                    )
+            for stale_lead in active_leads:
+                async with _get_lead_lock(stale_lead.lead_id):
+                    # Re-read fresh state inside the per-lead lock so concurrent STOP / /called is never overwritten
+                    lead = store.load_lead(stale_lead.lead_id)
+                    if not lead or lead.dead_no_reengage or lead.state == LeadState.CALLED:
+                        continue
+                    events = worker.tick(lead, now=now)
+                    if events:
+                        logger.info("Clock tick [%s]: %s", lead.lead_id, events)
+                        store.append_audit(
+                            lead_id=lead.lead_id,
+                            event_type="CLOCK_EVENTS",
+                            state_after=lead.state.value,
+                            flags=lead.flags,
+                            detail={"events": events},
+                            now=now,
+                        )
         except Exception as exc:
             logger.exception("Error inside 60s clock_loop: %s", exc)
 
@@ -347,20 +363,24 @@ async def telegram_webhook(
     has_media = any(k in message for k in ("document", "photo", "voice", "audio", "video"))
 
     if ASSOCIATE_CHAT_ID and chat_id == ASSOCIATE_CHAT_ID and text.startswith("/"):
-        ack = _handle_associate_command(text, now)
+        parts = text.strip().split()
+        target_lock = _get_lead_lock(parts[1]) if len(parts) >= 2 else asyncio.Lock()
+        async with target_lock:
+            ack = _handle_associate_command(text, now)
         transport.send_text(ASSOCIATE_CHAT_ID, ack)
         return {"ok": True, "associate_command": True}
 
     sender = message.get("from", {})
     lead_name = " ".join(filter(None, [sender.get("first_name"), sender.get("last_name")])).strip() or f"Lead {chat_id}"
 
-    lead = store.load_lead(chat_id) or LeadRecord(lead_id=chat_id, lead_name=lead_name)
-    reply = engine.handle_inbound(
-        lead=lead,
-        text=text or "[Media attachment sent]",
-        has_media_attachment=has_media,
-        now=now,
-    )
+    async with _get_lead_lock(chat_id):
+        lead = store.load_lead(chat_id) or LeadRecord(lead_id=chat_id, lead_name=lead_name)
+        reply = engine.handle_inbound(
+            lead=lead,
+            text=text or "[Media attachment sent]",
+            has_media_attachment=has_media,
+            now=now,
+        )
     return {
         "ok": True,
         "lead_id": lead.lead_id,
