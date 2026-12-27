@@ -1,0 +1,381 @@
+"""
+main.py — FastAPI Pilot Entrypoint for Singapore Real Estate AI Lead Coordinator
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import sqlite3
+import urllib.error
+import urllib.request
+from contextlib import asynccontextmanager
+from datetime import datetime
+from typing import Any, Dict, Literal, Optional
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from google import genai
+from google.genai import types
+from pydantic import BaseModel, Field
+
+from build_doc_v1 import (
+    SGT,
+    AssociateConfig,
+    ChannelTransport,
+    EscalationAndNurtureWorker,
+    HardenedHeuristicInterpreter,
+    LeadRecord,
+    LeadRole,
+    LeadState,
+    TurnPlan,
+)
+from infra_runtime import (
+    AuditedLeadCoordinatorEngine,
+    ResilientTransportWrapper,
+    SQLiteLeadStore,
+    TransientTransportError,
+    load_associate_config_from_env,
+)
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("pilot_main")
+
+
+class UpdateDeduplicator:
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        with sqlite3.connect(self.db_path, timeout=10.0) as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS processed_updates (
+                    update_id INTEGER PRIMARY KEY,
+                    chat_id TEXT NOT NULL,
+                    received_at TEXT NOT NULL
+                )
+                """
+            )
+
+    def try_claim(self, update_id: int, chat_id: str, now: datetime) -> bool:
+        with sqlite3.connect(self.db_path, timeout=10.0) as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO processed_updates (update_id, chat_id, received_at)
+                VALUES (?, ?, ?)
+                """,
+                (update_id, chat_id, now.isoformat()),
+            )
+            return cur.rowcount == 1
+
+
+class LiveTelegramBotTransport:
+    def __init__(self, bot_token: str, dry_run: bool = False):
+        if not bot_token and not dry_run:
+            raise EnvironmentError("TELEGRAM_BOT_TOKEN must be set unless PILOT_DRY_RUN=true.")
+        self.bot_token = bot_token
+        self.dry_run = dry_run
+        self._api_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+
+    @property
+    def channel_name(self) -> str:
+        return "telegram"
+
+    def send_text(
+        self,
+        recipient_id: str,
+        text: str,
+        last_inbound_at: Optional[datetime] = None,
+        now: Optional[datetime] = None,
+    ) -> None:
+        if self.dry_run:
+            logger.info("[DRY_RUN -> %s] %s", recipient_id, text)
+            return
+
+        payload = json.dumps({"chat_id": recipient_id, "text": text}).encode("utf-8")
+        req = urllib.request.Request(
+            self._api_url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                if resp.status >= 500:
+                    raise TransientTransportError(f"Telegram 5xx: {resp.status}")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429:
+                retry_after = float(exc.headers.get("Retry-After", "2.0"))
+                raise TransientTransportError("Telegram 429 rate limited", retry_after_sec=retry_after) from exc
+            if exc.code >= 500:
+                raise TransientTransportError(f"Telegram HTTP {exc.code}") from exc
+            logger.error("Permanent Telegram HTTP %s for chat %s: %s", exc.code, recipient_id, exc.read())
+        except urllib.error.URLError as exc:
+            raise TransientTransportError(f"Telegram network error: {exc.reason}") from exc
+
+    def send_approved_template(
+        self, recipient_id: str, template_name: str, params: Dict[str, str], fallback_text: str
+    ) -> None:
+        self.send_text(recipient_id, fallback_text)
+
+
+class TurnPlanSchema(BaseModel):
+    intent: Literal["qualify", "consent", "nurture_only", "live_request"] = Field(
+        description="Primary conversational intent."
+    )
+    role_hint: Optional[Literal["BUY", "SELL", "DUAL"]] = Field(default=None)
+    extracted_area: Optional[str] = Field(default=None)
+    extracted_property_type: Optional[str] = Field(default=None)
+    extracted_budget_or_asking: Optional[str] = Field(default=None)
+    extracted_timeline: Optional[str] = Field(default=None)
+    extracted_financing_or_occupancy: Optional[str] = Field(default=None)
+    extracted_decision_maker: Optional[str] = Field(default=None)
+    selling_first: Optional[bool] = Field(default=None)
+    contact_window: Optional[str] = Field(default=None)
+
+
+class GeminiStructuredInterpreter:
+    SYSTEM_INSTRUCTION = (
+        "You are a structured entity and intent extractor for a Singapore residential real estate coordinator. "
+        "Extract ONLY facts explicitly stated by the user in Singapore context (HDB, BTO, MOP, HFE, EC, condo). "
+        "Respect negations strictly ('not selling first' -> selling_first=false, role_hint=null). "
+        "Never extract NRIC/FIN numbers, exact salaries, CPF balances, or commission percentages."
+    )
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model_name: str = "gemini-2.5-flash",
+        fallback: Optional[HardenedHeuristicInterpreter] = None,
+    ):
+        self.api_key = api_key or os.getenv("GEMINI_API_KEY", "").strip()
+        self.model_name = model_name
+        self.fallback = fallback or HardenedHeuristicInterpreter()
+        self.client = genai.Client(api_key=self.api_key) if self.api_key else None
+
+    def turn(self, message: str, lead: LeadRecord) -> TurnPlan:
+        if not self.client:
+            return self.fallback.turn(message, lead)
+
+        prompt = (
+            f"Current lead state: role={lead.role.value}, state={lead.state.value}, "
+            f"known_buy_area={lead.buy_profile.area}, known_sell_area={lead.sell_profile.area}, "
+            f"selling_first={lead.selling_first}.\n"
+            f"Inbound message: {message}"
+        )
+        try:
+            response = self.client.models.generate_content(
+                model=self.model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=self.SYSTEM_INSTRUCTION,
+                    response_mime_type="application/json",
+                    response_schema=TurnPlanSchema,
+                    temperature=0.0,
+                ),
+            )
+            parsed: Optional[TurnPlanSchema] = response.parsed
+            if parsed is None:
+                return self.fallback.turn(message, lead)
+
+            return TurnPlan(
+                intent=parsed.intent,
+                role_hint=LeadRole(parsed.role_hint) if parsed.role_hint else None,
+                extracted_area=parsed.extracted_area,
+                extracted_property_type=parsed.extracted_property_type,
+                extracted_budget_or_asking=parsed.extracted_budget_or_asking,
+                extracted_timeline=parsed.extracted_timeline,
+                extracted_financing_or_occupancy=parsed.extracted_financing_or_occupancy,
+                extracted_decision_maker=parsed.extracted_decision_maker,
+                selling_first=parsed.selling_first,
+                contact_window=parsed.contact_window,
+            )
+        except Exception as exc:
+            logger.warning("GeminiStructuredInterpreter fallback triggered (%s): %s", type(exc).__name__, exc)
+            return self.fallback.turn(message, lead)
+
+
+DB_PATH = os.getenv("PILOT_DB_PATH", "pilot_leads.db")
+WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+ASSOCIATE_CHAT_ID = os.getenv("ASSOCIATE_TELEGRAM_CHAT_ID", "").strip()
+DRY_RUN = os.getenv("PILOT_DRY_RUN", "true").strip().lower() in ("1", "true", "yes")
+
+store = SQLiteLeadStore(db_path=DB_PATH)
+dedup = UpdateDeduplicator(db_path=DB_PATH)
+cfg: AssociateConfig = load_associate_config_from_env(strict=not DRY_RUN)
+
+raw_tg = LiveTelegramBotTransport(
+    bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
+    dry_run=DRY_RUN,
+)
+transport: ChannelTransport = ResilientTransportWrapper(inner=raw_tg)
+
+
+def push_to_associate(lead_id: str, summary_text: str) -> None:
+    target = ASSOCIATE_CHAT_ID or "ASSOCIATE_UNCONFIGURED"
+    logger.info("ASSOCIATE PUSH [%s -> %s]:\n%s", lead_id, target, summary_text)
+    if ASSOCIATE_CHAT_ID:
+        transport.send_text(ASSOCIATE_CHAT_ID, summary_text)
+    store.append_audit(
+        lead_id=lead_id,
+        event_type="ASSOCIATE_PUSH",
+        state_after="PUSHED",
+        flags=[],
+        detail={"preview": summary_text[:240]},
+    )
+
+
+interpreter = GeminiStructuredInterpreter(
+    model_name=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+)
+engine = AuditedLeadCoordinatorEngine(
+    config=cfg,
+    transport=transport,
+    send_associate_push=push_to_associate,
+    store=store,
+)
+engine.interpreter = interpreter
+
+worker = EscalationAndNurtureWorker(
+    config=cfg,
+    transport=transport,
+    send_associate_push=push_to_associate,
+    save_lead=store.save_lead,
+)
+
+
+async def clock_loop(stop_event: asyncio.Event) -> None:
+    logger.info("60-second EscalationAndNurtureWorker clock loop started.")
+    while not stop_event.is_set():
+        now = datetime.now(SGT)
+        try:
+            active_leads = store.list_active_clock_leads()
+            for lead in active_leads:
+                events = worker.tick(lead, now=now)
+                if events:
+                    logger.info("Clock tick [%s]: %s", lead.lead_id, events)
+                    store.append_audit(
+                        lead_id=lead.lead_id,
+                        event_type="CLOCK_EVENTS",
+                        state_after=lead.state.value,
+                        flags=lead.flags,
+                        detail={"events": events},
+                        now=now,
+                    )
+        except Exception as exc:
+            logger.exception("Error inside 60s clock_loop: %s", exc)
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=60.0)
+        except asyncio.TimeoutError:
+            pass
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    stop_event = asyncio.Event()
+    task = asyncio.create_task(clock_loop(stop_event))
+    yield
+    stop_event.set()
+    await task
+
+
+app = FastAPI(title="SG Real Estate Lead Coordinator Pilot", version="1.0.0", lifespan=lifespan)
+
+
+def _handle_associate_command(text: str, now: datetime) -> str:
+    parts = text.strip().split()
+    cmd = parts[0].lower()
+
+    if cmd == "/called" and len(parts) >= 2:
+        target_id = parts[1]
+        lead = store.load_lead(target_id)
+        if not lead:
+            return f"Lead {target_id} not found."
+        lead.state = LeadState.CALLED
+        lead.p0_live_request_active = False
+        store.save_lead(lead)
+        store.append_audit(target_id, "ASSOCIATE_MARKED_CALLED", lead.state.value, lead.flags, {}, now=now)
+        return f"Marked {lead.lead_name} ({target_id}) as CALLED — escalation clocks stopped."
+
+    if cmd == "/intake" and len(parts) >= 3:
+        target_id = parts[1]
+        lead_name = " ".join(parts[2:])
+        lead = store.load_lead(target_id) or LeadRecord(lead_id=target_id, lead_name=lead_name)
+        engine.send_intake(lead, "Q_BUY_TIMELINE", now=now)
+        return f"Sent INV-2 identity intake to {lead_name} ({target_id})."
+
+    if cmd == "/queue":
+        active = store.list_active_clock_leads()
+        if not active:
+            return "Active queue is empty."
+        lines = [f"• {r.lead_name} ({r.lead_id}) — {r.state.value} | flags={r.flags}" for r in active]
+        return "Active Queue:\n" + "\n".join(lines)
+
+    return "Commands: /called <lead_id> | /intake <chat_id> <lead_name> | /queue"
+
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    if WEBHOOK_SECRET and x_telegram_bot_api_secret_token != WEBHOOK_SECRET:
+        raise HTTPException(status_code=401, detail="Invalid Telegram webhook secret token.")
+
+    update: Dict[str, Any] = await request.json()
+    update_id = update.get("update_id")
+    message = update.get("message") or update.get("edited_message")
+    if update_id is None or not message:
+        return {"ok": True, "ignored": "no_message"}
+
+    chat = message.get("chat", {})
+    chat_id = str(chat.get("id", ""))
+    if not chat_id:
+        return {"ok": True, "ignored": "no_chat_id"}
+
+    now = datetime.now(SGT)
+    if not dedup.try_claim(int(update_id), chat_id, now):
+        logger.info("Duplicate update_id=%s ignored (D4).", update_id)
+        return {"ok": True, "deduplicated": True}
+
+    text: str = (message.get("text") or message.get("caption") or "").strip()
+    has_media = any(k in message for k in ("document", "photo", "voice", "audio", "video"))
+
+    if ASSOCIATE_CHAT_ID and chat_id == ASSOCIATE_CHAT_ID and text.startswith("/"):
+        ack = _handle_associate_command(text, now)
+        transport.send_text(ASSOCIATE_CHAT_ID, ack)
+        return {"ok": True, "associate_command": True}
+
+    sender = message.get("from", {})
+    lead_name = " ".join(filter(None, [sender.get("first_name"), sender.get("last_name")])).strip() or f"Lead {chat_id}"
+
+    lead = store.load_lead(chat_id) or LeadRecord(lead_id=chat_id, lead_name=lead_name)
+    reply = engine.handle_inbound(
+        lead=lead,
+        text=text or "[Media attachment sent]",
+        has_media_attachment=has_media,
+        now=now,
+    )
+    return {
+        "ok": True,
+        "lead_id": lead.lead_id,
+        "state": lead.state.value,
+        "flags": lead.flags,
+        "replied": bool(reply),
+    }
+
+
+@app.get("/health")
+async def health() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "associate": cfg.associate_name,
+        "cea_reg_no": cfg.cea_reg_no,
+        "dry_run": DRY_RUN,
+        "active_leads": len(store.list_active_clock_leads()),
+    }
