@@ -51,9 +51,9 @@ def load_associate_config_from_env(strict: bool = True) -> AssociateConfig:
     esc_contact = os.getenv("ESCALATION_CONTACT", "colleague").strip()
 
     return AssociateConfig(
-        associate_name=name or "Marcus",
+        associate_name=name or "Nas",
         agency_name=agency or "PropNex Realty",
-        cea_reg_no=cea or "R012345A",
+        cea_reg_no=cea or "R016753G",
         associate_phone=phone or "+65 8000 0000",
         agency_licence_no=licence or "L3008022J",
         live_SLA=live_sla,

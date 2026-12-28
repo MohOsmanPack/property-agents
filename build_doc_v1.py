@@ -249,9 +249,9 @@ class EntryReason(str, Enum):
 
 @dataclass(frozen=True)
 class AssociateConfig:
-    associate_name: str = "Marcus"
+    associate_name: str = "Nas"
     agency_name: str = "PropNex Realty"
-    cea_reg_no: str = "R012345A"
+    cea_reg_no: str = "R016753G"
     associate_phone: str = "+65 8000 0000"
     agency_licence_no: str = "L3008022J"
     live_SLA: Optional[int] = 15
