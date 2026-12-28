@@ -499,6 +499,31 @@ async def telegram_webhook(
             has_media_attachment=has_media,
             now=now,
         )
+
+        # Push real-time lead alert to Nas via Telegram when escalated or phone number shared
+        _phone_match = __import__("re").search(r"(?:\+65[\s-]?)?[89]\d{3}[\s-]?\d{4}", text)
+        _is_escalated = (
+            getattr(lead, "escalated", False)
+            or str(getattr(lead, "callback", "")).endswith("PENDING")
+            or str(getattr(lead, "callback", "")).endswith("CONFIRMED")
+            or "sent your details directly to" in reply
+            or "flag this to" in reply.lower()
+            or "follow up personally" in reply.lower()
+        )
+        if _phone_match or _is_escalated:
+            _lead_name = getattr(lead, "name", None) or (message.get("from") or {}).get("first_name") or "Telegram Lead"
+            _lead_user = (message.get("from") or {}).get("username")
+            _handle = f"@{_lead_user}" if _lead_user else f"chat_id:{chat_id}"
+            _phone_str = _phone_match.group(0) if _phone_match else (getattr(lead, "phone", None) or "Not provided yet")
+            _alert_msg = (
+                f"🔔 *New Lead / Client Handoff for Nas*\n"
+                f"• *Client:* {_lead_name} ({_handle})\n"
+                f"• *Phone:* {_phone_str}\n"
+                f"• *Latest Message:* {text}\n"
+                f"• *Bot Reply:* {reply}"
+            )
+            notify_associate_telegram(_alert_msg)
+
     return {
         "ok": True,
         "lead_id": lead.lead_id,
