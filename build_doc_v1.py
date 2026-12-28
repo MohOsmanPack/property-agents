@@ -835,7 +835,7 @@ class LeadCoordinatorEngine:
         if (
             os.getenv("USE_CONVERSATIONAL_ENGINE_V3", "").lower() in ("1", "true", "yes")
             and not bool(DeterministicDetectors.TRUST_PROBE.search(text))
-            and re.match(r"^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|how\s+are\s+you(?:\s+today)?|all\s+good|ok|okay|thanks|thank\s+you|any\s+(?:new\s+)?listings?)[!.?\s]*$", text.strip(), re.IGNORECASE)
+            and re.match(r"^(?:hi|hello|hey|வணக்கம்|你好|您好|selamat(?:\s+(?:pagi|petang|malam))?|apa\s+khabar|good\s+(?:morning|afternoon|evening)|how\s+are\s+you(?:\s+today)?|all\s+good|ok|okay|thanks|thank\s+you|any\s+(?:new\s+)?listings?)[!.?\s]*$", text.strip(), re.IGNORECASE)
         ):
             plan = TurnPlan(intent="chat")
         else:
