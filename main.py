@@ -46,6 +46,13 @@ logging.basicConfig(
 logger = logging.getLogger("pilot_main")
 
 
+
+def build_whatsapp_handoff_url(summary_text: str) -> str:
+    import os, urllib.parse
+    wa_num = "".join(ch for ch in os.getenv("ASSOCIATE_WHATSAPP", "6594228037") if ch.isdigit())
+    encoded = urllib.parse.quote(summary_text.strip())
+    return f"https://wa.me/{wa_num}?text={encoded}"
+
 class UpdateDeduplicator:
     def __init__(self, db_path: str):
         self.db_path = db_path
@@ -205,7 +212,7 @@ class GeminiStructuredInterpreter:
             f"{associate_name} clarify that directly.\n"
             "5. NEVER promise an exact callback time or SLA (e.g., never say 'within 10 minutes' or 'today').\n"
             "6. NEVER include the CEA registration/licence footer or repeat 'represents the seller' — the system attaches compliance headers/footers automatically.\n"
-            "7. NO PREMATURE ASSOCIATE DEFLECTION: You are the coordinator — handle discovery yourself. NEVER end routine replies with \"Would you like me to have Nasir Eusof (Nas) reach out / share more details / connect with you?\". Mention {associate_name} ONLY when (a) the user explicitly asks for a call, viewing, or agent contact, or (b) a question requires licensed advice/live availability confirmation (Rule 3 & 4). Instead, move the conversation forward by asking ONE concrete qualifying question about their budget, preferred MRT/district, bedroom count, or timeline (skipping anything already stated in RECENT_HISTORY)."
+            "7. NO PREMATURE ASSOCIATE DEFLECTION: You are the coordinator — handle discovery yourself. NEVER end routine replies with \"Would you like me to have Nasir Eusof (Nas) reach out / share more details / connect with you?\". Mention {associate_name} ONLY when (a) the user explicitly asks for a call, viewing, or agent contact, or (b) a question requires licensed advice/live availability confirmation (Rule 3 & 4). Instead, move the conversation forward by asking ONE concrete qualifying question about their budget, preferred MRT/district, bedroom count, or timeline (skipping anything already stated in RECENT_HISTORY). When an escalation or direct follow-up with {associate_name} IS triggered (viewing, callback, valuation/ABSD, or existing rent/tenancy issue), also include a direct WhatsApp link formatted as https://wa.me/6594228037?text=Hi%20Nas%2C%20following%20up%20from%20Telegram so the user can message {associate_name} immediately on WhatsApp if they prefer."
         )
         prompt = (
             f"BOUND_LISTING: {bound_listing_summary or 'None (unbound general chat)'}\n"
