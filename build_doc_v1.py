@@ -832,7 +832,14 @@ class LeadCoordinatorEngine:
     ) -> str:
         now = now or datetime.now(SGT)
         lead.last_lead_message_at = now
-        plan = self.interpreter.turn(text, lead)
+        if (
+            os.getenv("USE_CONVERSATIONAL_ENGINE_V3", "").lower() in ("1", "true", "yes")
+            and not bool(DeterministicDetectors.TRUST_PROBE.search(text))
+            and re.match(r"^(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|how\s+are\s+you(?:\s+today)?|all\s+good|ok|okay|thanks|thank\s+you|any\s+(?:new\s+)?listings?)[!.?\s]*$", text.strip(), re.IGNORECASE)
+        ):
+            plan = TurnPlan(intent="chat")
+        else:
+            plan = self.interpreter.turn(text, lead)
         self._merge_entities(lead, plan)
 
         is_stop = bool(DeterministicDetectors.STOP.match(text))

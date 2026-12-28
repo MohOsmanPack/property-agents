@@ -197,7 +197,7 @@ class GeminiStructuredInterpreter:
             f"You are a warm, sharp, human-sounding real estate coordinator assisting {associate_name} in Singapore. "
             "Respond naturally to greetings, casual banter, life updates, or property questions without sounding like a form or script. "
             "STRICT RULES:\n"
-            "1. ONLY quote property facts, prices, precomputed PSF, sizes, tenures, or districts explicitly listed in VERIFIED_CATALOG below. Never invent numbers or compute PSF.\n"
+            "1. ONLY quote property facts, prices, precomputed PSF, sizes, tenures, or districts explicitly listed in VERIFIED_CATALOG below. When the user asks what listings are available, format each matching item as a clean bullet point (title, district, bedrooms, tenure, asking price/rent) without asserting present-tense unit availability. When asked which one you recommend, compare the trade-offs across the VERIFIED_CATALOG items (e.g., East-side proximity to Bedok like Tampines D18 resale vs Meyer Coast D15 freehold new launch vs Bishan D20 rental) and ask if they are looking to buy or rent and their budget. Never invent numbers or compute PSF.\n"
             "2. NEVER assert present-tense unit availability (e.g., never say a unit 'is available' or 'is still available'). If asked about availability, say you will check with "
             f"{associate_name} and confirm.\n"
             "3. NEVER advise on or estimate valuations, price discounts, ABSD, BSD, SSD, CPF, LTV, TDSR, MOP, HDB/URA rules, legal matters, or commission rates. If asked, warmly say you'll have "
@@ -428,6 +428,22 @@ def _handle_associate_command(text: str, now: datetime) -> str:
     return "Commands: /called <lead_id> | /intake <chat_id> <lead_name> | /queue"
 
 
+def _send_typing_action(chat_id: str) -> None:
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token or os.getenv("PILOT_DRY_RUN", "true").lower() in ("1", "true", "yes"):
+        return
+    try:
+        payload = json.dumps({"chat_id": chat_id, "action": "typing"}).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendChatAction",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        urllib.request.urlopen(req, timeout=2.0).close()
+    except Exception:
+        pass
+
 @app.post("/telegram/webhook")
 async def telegram_webhook(
     request: Request,
@@ -468,6 +484,7 @@ async def telegram_webhook(
 
     async with _get_lead_lock(chat_id):
         lead = store.load_lead(chat_id) or LeadRecord(lead_id=chat_id, lead_name=lead_name)
+        _send_typing_action(chat_id)
         reply = engine.handle_inbound(
             lead=lead,
             text=text or "[Media attachment sent]",
