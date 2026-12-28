@@ -35,6 +35,8 @@ def load_associate_config_from_env(strict: bool = True) -> AssociateConfig:
     name = os.getenv("ASSOCIATE_NAME", "").strip()
     agency = os.getenv("AGENCY_NAME", "").strip()
     cea = os.getenv("CEA_REG_NO", "").strip()
+    phone = os.getenv("ASSOCIATE_PHONE", "").strip()
+    licence = os.getenv("AGENCY_LICENCE_NO", "").strip()
 
     if strict and (not name or not agency or not cea):
         raise EnvironmentError(
@@ -52,6 +54,8 @@ def load_associate_config_from_env(strict: bool = True) -> AssociateConfig:
         associate_name=name or "Marcus",
         agency_name=agency or "PropNex Realty",
         cea_reg_no=cea or "R012345A",
+        associate_phone=phone or "+65 8000 0000",
+        agency_licence_no=licence or "L3008022J",
         live_SLA=live_sla,
         auto_hold=auto_hold,
         availability_status=avail,
@@ -201,7 +205,7 @@ class SQLiteLeadStore:
                 """
                 SELECT payload_json FROM leads
                 WHERE dead_no_reengage = 0
-                  AND state IN ('AWAITING_ASSOCIATE', 'MANUAL_OWNED', 'NURTURE_ONLY', 'ENGAGED', 'CONTACTED')
+                  AND state IN ('AWAITING_ASSOCIATE', 'MANUAL_OWNED', 'NURTURE_ONLY', 'ENGAGED', 'CONTACTED', 'QUALIFIED', 'COOLED')
                 """
             ).fetchall()
         return [self._hydrate(json.loads(r[0])) for r in rows]
@@ -219,6 +223,12 @@ class SQLiteLeadStore:
         d["buy_profile"] = ModeProfile(**d["buy_profile"])
         d["sell_profile"] = ModeProfile(**d["sell_profile"])
         d["asked_gap_keys"] = set(d["asked_gap_keys"])
+        d.setdefault("bound_listing_id", None)
+        d.setdefault("representation_disclosed", False)
+        d.setdefault("disclosed_matters", [])
+        d.setdefault("turn_count", 0)
+        d.setdefault("last_trigger_source", "deterministic_route")
+        d.setdefault("v3_history", [])
         return LeadRecord(**d)
 
 

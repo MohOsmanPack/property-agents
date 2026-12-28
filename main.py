@@ -138,6 +138,28 @@ class TurnPlanSchema(BaseModel):
     contact_window: Optional[str] = Field(default=None)
 
 
+class V3ReplySchema(BaseModel):
+    reply_text: str = Field(
+        description=(
+            "Warm, natural, concise Singapore real-estate coordinator reply in plain text (2-4 sentences max). "
+            "Never repeat upfront seller representation disclosures or CEA footer lines. "
+            "NEVER assert present-tense unit availability (e.g., never say a unit 'is still available')."
+        )
+    )
+    includes_listing_facts: bool = Field(
+        description=(
+            "Telemetry metadata ONLY: True if reply_text states specific property figures, prices, "
+            "precomputed PSF, bedrooms, tenure, floor, or district from the verified catalog."
+        )
+    )
+    escalate_requested: bool = Field(
+        default=False,
+        description=(
+            "Advisory signal ONLY: True only if the user explicitly demands an urgent live call or human agent right now."
+        ),
+    )
+
+
 class GeminiStructuredInterpreter:
     SYSTEM_INSTRUCTION = (
         "You are a structured entity and intent extractor for a Singapore residential real estate coordinator. "
@@ -149,13 +171,66 @@ class GeminiStructuredInterpreter:
     def __init__(
         self,
         api_key: Optional[str] = None,
-        model_name: str = "gemini-2.5-flash",
+        model_name: Optional[str] = None,
         fallback: Optional[HardenedHeuristicInterpreter] = None,
     ):
         self.api_key = api_key or os.getenv("GEMINI_API_KEY", "").strip()
-        self.model_name = model_name
+        self.model_name = (model_name or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")).strip()
         self.fallback = fallback or HardenedHeuristicInterpreter()
         self.client = genai.Client(api_key=self.api_key) if self.api_key else None
+
+    def converse_v3(
+        self,
+        message: str,
+        lead: Any,
+        associate_name: str,
+        catalog_summary: str,
+        bound_listing_summary: str,
+        conversation_history: list[str],
+    ) -> dict:
+        sys_prompt = (
+            f"You are a warm, sharp, human-sounding real estate coordinator assisting {associate_name} in Singapore. "
+            "Respond naturally to greetings, casual banter, life updates, or property questions without sounding like a form or script. "
+            "STRICT RULES:\n"
+            "1. ONLY quote property facts, prices, precomputed PSF, sizes, tenures, or districts explicitly listed in VERIFIED_CATALOG below. Never invent numbers or compute PSF.\n"
+            "2. NEVER assert present-tense unit availability (e.g., never say a unit 'is available' or 'is still available'). If asked about availability, say you will check with "
+            f"{associate_name} and confirm.\n"
+            "3. NEVER advise on or estimate valuations, price discounts, ABSD, BSD, SSD, CPF, LTV, TDSR, MOP, HDB/URA rules, legal matters, or commission rates. If asked, warmly say you'll have "
+            f"{associate_name} clarify that directly.\n"
+            "4. NEVER promise an exact callback time or SLA (e.g., never say 'within 10 minutes' or 'today').\n"
+            "5. NEVER include the CEA registration/licence footer or repeat 'represents the seller' — the system attaches compliance headers/footers automatically.\n"
+            "6. Ask at most ONE natural follow-up question when helpful, and never interrogate."
+        )
+        prompt = (
+            f"BOUND_LISTING: {bound_listing_summary or 'None (unbound general chat)'}\n"
+            f"VERIFIED_CATALOG:\n{catalog_summary}\n"
+            f"RECENT_HISTORY:\n" + "\n".join(conversation_history[-6:]) + "\n"
+            f"USER_MESSAGE: {message}"
+        )
+        if not self.client:
+            return {"reply_text": "", "includes_listing_facts": False, "escalate_requested": False, "served_by": "fallback", "error": "no_client"}
+        try:
+            resp = self.client.models.generate_content(
+                model=self.model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=sys_prompt,
+                    response_mime_type="application/json",
+                    response_schema=V3ReplySchema,
+                    temperature=0.35,
+                ),
+            )
+            raw_text = (getattr(resp, "text", None) or "").strip()
+            parsed = V3ReplySchema.model_validate_json(raw_text)
+            return {
+                "reply_text": parsed.reply_text.strip(),
+                "includes_listing_facts": bool(parsed.includes_listing_facts),
+                "escalate_requested": bool(parsed.escalate_requested),
+                "served_by": "gemini",
+            }
+        except Exception as exc:
+            logger.warning("converse_v3 schema/API fallback triggered (%s): %s", self.model_name, exc)
+            return {"reply_text": "", "includes_listing_facts": False, "escalate_requested": False, "served_by": "fallback", "error": type(exc).__name__}
 
     def turn(self, message: str, lead: LeadRecord) -> TurnPlan:
         if not self.client:
@@ -230,14 +305,27 @@ def push_to_associate(lead_id: str, summary_text: str) -> None:
 
 
 interpreter = GeminiStructuredInterpreter(
-    model_name=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+    model_name=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
 )
+import pathlib
+
+def _load_listings_catalog(target_engine):
+    from listings_validator import load_catalog
+    try:
+        loaded, cache_ver = load_catalog("listings.json")
+        target_engine.listings = loaded
+        target_engine.catalog = loaded
+        logger.info("Validated and loaded %d listings (cache_version=%d) into engine catalog.", len(loaded), cache_ver)
+    except Exception as exc:
+        logger.error("Catalog validation/load failed for listings.json: %s", exc)
+
 engine = AuditedLeadCoordinatorEngine(
     config=cfg,
     transport=transport,
     send_associate_push=push_to_associate,
     store=store,
 )
+_load_listings_catalog(engine)
 engine.interpreter = interpreter
 
 worker = EscalationAndNurtureWorker(

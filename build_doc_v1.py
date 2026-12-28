@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Callable, Dict, List, Optional, Protocol, Set, Tuple
+from listings_validator import is_listing_fresh
+from typing import Any, Callable, Dict, List, Optional, Protocol, Set, Tuple
 
 SGT = timezone(timedelta(hours=8))
 logger = logging.getLogger("build_doc_v1")
@@ -55,6 +57,9 @@ OUTBOUND_COPY: Dict[str, str] = {
     ),
     "TPL_HARD_STOP_NEUTRAL": (
         "I'll flag this to {associate_name} to follow up with you directly."
+    ),
+    "TPL_V3_VERIFY_WITH_ASSOCIATE": (
+        "Let me check directly with {associate_name} to confirm the latest details for you — are you looking at a particular area or bedroom size?"
     ),
     "TPL_LINT_FALLBACK_ACK": (
         "Thanks for sharing — I've noted this down for {associate_name} to review with you."
@@ -247,6 +252,8 @@ class AssociateConfig:
     associate_name: str = "Marcus"
     agency_name: str = "PropNex Realty"
     cea_reg_no: str = "R012345A"
+    associate_phone: str = "+65 8000 0000"
+    agency_licence_no: str = "L3008022J"
     live_SLA: Optional[int] = 15
     auto_hold: bool = True
     availability_status: str = "busy"
@@ -319,6 +326,12 @@ class LeadRecord:
     asked_gap_keys: Set[str] = field(default_factory=set)
     anchor_quote: str = ""
     latest_quote: str = ""
+    bound_listing_id: Optional[str] = None
+    representation_disclosed: bool = False
+    disclosed_matters: List[str] = field(default_factory=list)
+    turn_count: int = 0
+    last_trigger_source: str = "deterministic_route"
+    v3_history: List[str] = field(default_factory=list)
 
 
 NRIC_FIN_REGEX = re.compile(r"\b[STFGM]\s?\d{7}\s?[A-Z]\b", re.IGNORECASE)
@@ -343,7 +356,7 @@ class LintResult:
 class UnifiedLintGate:
     @staticmethod
     def _extract_4grams(text: str) -> Set[Tuple[str, ...]]:
-        tokens = re.findall(r"[a-z0-9]+", text.lower())
+        tokens = re.findall(r"[0-9A-Za-z_\u00c0-\u024f\u0b80-\u0bff\u4e00-\u9fff]+", text.lower())
         return {tuple(tokens[i : i + 4]) for i in range(len(tokens) - 3)} if len(tokens) >= 4 else set()
 
     @classmethod
@@ -603,6 +616,64 @@ class LeadCoordinatorEngine:
         self.send_associate_push = send_associate_push
         self.save_lead = save_lead
         self.interpreter = interpreter or HardenedHeuristicInterpreter()
+        self.catalog: Dict[str, Any] = {}
+        self.listings: Dict[str, Any] = {}
+
+    _PRESENT_AVAILABILITY_RE = re.compile(
+        r"\b(is|are|still|currently|remains?)\s+(?:unit\s+)?(available|vacant|on the market)\b",
+        re.IGNORECASE,
+    )
+    _FORBIDDEN_POLICY_RE = re.compile(
+        r"\b(absd|bsd|ssd|tdsr|msr|ltv|cpf|mop|minimum occupation period|commission|co-?broke|valuation is|worth around|can go down to|discount of)\b",
+        re.IGNORECASE,
+    )
+    _FORBIDDEN_SLA_RE = re.compile(
+        r"\b(within \d+ (?:min|minute|hour)s?|in \d+ (?:min|minute|hour)s?|call you at \d|by \d{1,2}(?:am|pm)|later today|this afternoon|tonight|shortly|right away|as soon as possible)\b",
+        re.IGNORECASE,
+    )
+
+    def _validate_v3_reply_claims(
+        self,
+        reply_text: str,
+        catalog_summary: str,
+        bound_listing_summary: str,
+    ) -> Tuple[bool, str]:
+        txt = (reply_text or "").strip()
+        if not txt:
+            return False, "empty_reply"
+        if self._PRESENT_AVAILABILITY_RE.search(txt):
+            return False, "q9_present_availability_blocked"
+        if self._FORBIDDEN_POLICY_RE.search(txt):
+            return False, "forbidden_policy_or_valuation_claim"
+        if self._FORBIDDEN_SLA_RE.search(txt):
+            return False, "forbidden_sla_promise"
+
+        scope_corpus = bound_listing_summary.strip() if bound_listing_summary.strip() else catalog_summary
+        allowed_currency: Set[str] = set()
+        allowed_general: Set[str] = set()
+        for line in scope_corpus.splitlines():
+            for m in re.findall(r"(?:Price:\s*\$?|\$)(\d[\d,]*(?:\.\d+)?)", line, re.IGNORECASE):
+                allowed_currency.add(re.sub(r"[,\s]", "", m))
+            for m in re.findall(r"\b\d[\d,]*(?:\.\d+)?\b", line):
+                allowed_general.add(re.sub(r"[,\s]", "", m))
+
+        for cm in re.finditer(r"\$\s*(\d[\d,]*(?:\.\d+)?)(\s*[km])?\b", txt, re.IGNORECASE):
+            base = float(cm.group(1).replace(",", ""))
+            mult = (cm.group(2) or "").strip().lower()
+            if mult == "k":
+                base *= 1_000
+            elif mult == "m":
+                base *= 1_000_000
+            norm_val = str(int(base)) if base.is_integer() else str(base)
+            if norm_val not in allowed_currency:
+                return False, f"unverified_currency:{cm.group(0)}"
+
+        scrubbed = re.sub(r"\$\s*\d[\d,]*(?:\.\d+)?(?:\s*[km])?\b", "", txt, flags=re.IGNORECASE)
+        for raw_num in re.findall(r"\b\d[\d,]{2,}(?:\.\d+)?\b", scrubbed):
+            norm = re.sub(r"[,\s]", "", raw_num)
+            if norm not in allowed_general:
+                return False, f"unverified_figure:{raw_num}"
+        return True, "ok"
 
     def _emit_lead_reply(self, lead: LeadRecord, key: str, now: datetime, **fmt_kwargs: str) -> str:
         fmt_kwargs.setdefault("associate_name", self.cfg.associate_name)
@@ -769,7 +840,25 @@ class LeadCoordinatorEngine:
         is_pii = has_media_attachment or bool(NRIC_FIN_REGEX.search(text))
         is_recon = bool(DeterministicDetectors.RECON_FULL.search(text))
         is_all_caps = len(text) >= 10 and text.isupper()
-        is_p0 = bool(DeterministicDetectors.HARD_LIVE_DEMAND.search(text)) or is_all_caps or plan.intent == "live_request"
+        hard_demand_m = DeterministicDetectors.HARD_LIVE_DEMAND.search(text)
+        explicit_urgency_demand = bool(
+            re.search(r"\b(call|ring|phone|speak|talk|contact|reach)\b", text, re.IGNORECASE)
+            and re.search(r"\b(now|urgent|urgently|asap|immediately|right away)\b", text, re.IGNORECASE)
+        )
+        if hard_demand_m:
+            is_p0 = True
+            trigger_source = f"demand_lexicon:{hard_demand_m.group(0).lower()}"
+        elif is_all_caps:
+            is_p0 = True
+            trigger_source = "all_caps"
+        elif plan.intent == "live_request" and explicit_urgency_demand:
+            is_p0 = True
+            trigger_source = "engine_escalate_validated"
+        else:
+            is_p0 = False
+            trigger_source = "engine_escalate_rejected" if plan.intent == "live_request" else "deterministic_route"
+        lead.last_trigger_source = trigger_source
+        logger.info("Inbound P0 gate | lead=%s is_p0=%s trigger_source=%s", lead.lead_id, is_p0, trigger_source)
         is_trust = bool(DeterministicDetectors.TRUST_PROBE.search(text))
         is_bereavement = bool(DeterministicDetectors.BEREAVEMENT.search(text))
         is_distress = bool(DeterministicDetectors.DISTRESS.search(text))
@@ -955,6 +1044,154 @@ class LeadCoordinatorEngine:
             self.save_lead(lead)
             return reply
 
+        # === V3 PROPOSE / DISPOSE CONVERSATIONAL LAYER (USE_CONVERSATIONAL_ENGINE_V3=1) ===
+        if (
+            os.getenv("USE_CONVERSATIONAL_ENGINE_V3", "0").strip() == "1"
+            and hasattr(self.interpreter, "converse_v3")
+            and not text.strip().startswith("/")
+            and not is_stop
+            and not is_no_reengage
+            and not is_pii
+            and not is_recon
+            and not is_p0
+            and not is_trust
+            and not is_bereavement
+            and not is_distress
+            and not is_co_owner_friction
+            and not is_q10
+            and not matched_legal
+            and not matched_seller_tax
+            and not is_negotiation
+            and not is_advice
+            and plan.intent not in ("nurture_only", "consent")
+            and lead.state not in (LeadState.DEAD, LeadState.MANUAL_OWNED, LeadState.AWAITING_ASSOCIATE)
+        ):
+            active_catalog = self.catalog or self.listings or {}
+            cat_lines: List[str] = []
+            bound_summary = ""
+            bound_id = lead.bound_listing_id
+            for lid, item in active_catalog.items():
+                if not isinstance(item, dict):
+                    continue
+                status = str(item.get("status", "available")).lower()
+                proj_status = str(item.get("project_status", "launched")).lower()
+                if status != "available" or item.get("halted") or proj_status in ("pre_eoi", "fully_sold", "halted"):
+                    continue
+                if item.get("verified_at") and not is_listing_fresh(item, now):
+                    continue
+                price_val = item.get("asking_price", item.get("asking_rent", item.get("indicative_from_price", item.get("price", "N/A"))))
+                psf_val = item.get("psf", "N/A")
+                size_val = item.get("sqft", item.get("size", "N/A"))
+                beds_val = item.get("bedrooms", "N/A")
+                district_val = item.get("district", "N/A")
+                tenure_val = item.get("tenure", "N/A")
+                ltype_val = item.get("transaction_type", item.get("listing_type", ""))
+                title_val = item.get("title", item.get("street_name", lid))
+                summary = (
+                    f"[{lid}] {title_val} | {ltype_val} | Price: {price_val} | PSF: {psf_val} | "
+                    f"Tenure: {tenure_val} | Size: {size_val} | Beds: {beds_val} | District: {district_val}"
+                )
+                cat_lines.append(summary)
+                if bound_id and lid == bound_id:
+                    bound_summary = summary
+
+            catalog_str = "\n".join(cat_lines) or "No active listings loaded."
+            history_snapshot = list(lead.v3_history)
+            v3_out = self.interpreter.converse_v3(
+                message=text,
+                lead=lead,
+                associate_name=self.cfg.associate_name,
+                catalog_summary=catalog_str,
+                bound_listing_summary=bound_summary,
+                conversation_history=history_snapshot,
+            )
+
+            served_by = str(v3_out.get("served_by", "fallback"))
+            raw_reply = (v3_out.get("reply_text") or "").strip()
+
+            if v3_out.get("escalate_requested") and not explicit_urgency_demand:
+                lead.last_trigger_source = "engine_escalate_rejected"
+                logger.info("Advisory escalate_requested ignored (no deterministic urgency demand) | lead=%s", lead.lead_id)
+
+            claims_ok, claim_reason = self._validate_v3_reply_claims(raw_reply, catalog_str, bound_summary)
+            lint_res = UnifiedLintGate.lint_reply(raw_reply, self.cfg) if claims_ok else None
+
+            if not claims_ok or (lint_res is not None and not lint_res.passed):
+                block_reason = claim_reason if not claims_ok else "unified_lint_gate"
+                logger.warning("V3 reply blocked (%s); falling back to deterministic template.", block_reason)
+                lead.last_trigger_source = f"claim_filter_block:{block_reason}"
+                logger.info("V3 turn disposition | lead=%s served_by=template trigger_source=%s", lead.lead_id, lead.last_trigger_source)
+                if lead.state in (LeadState.NEW, LeadState.CONTACTED):
+                    lead.state = LeadState.ENGAGED
+                reply = self._emit_lead_reply(lead, "TPL_V3_VERIFY_WITH_ASSOCIATE", now)
+                self.save_lead(lead)
+                return reply
+
+            lead.last_trigger_source = "browse_v3"
+            logger.info("V3 turn disposition | lead=%s served_by=%s trigger_source=%s", lead.lead_id, served_by, lead.last_trigger_source)
+
+            parts: List[str] = []
+            if bound_id:
+                rep_role = "seller"
+                b_item = active_catalog.get(bound_id, {})
+                if isinstance(b_item, dict):
+                    rep_val = str(b_item.get("representation", "")).lower()
+                    tx_val = str(b_item.get("transaction_type", b_item.get("listing_type", ""))).lower()
+                    if rep_val == "landlord" or tx_val.startswith("rent"):
+                        rep_role = "landlord"
+                    elif rep_val == "buyer_agent":
+                        rep_role = "buyer"
+                    elif rep_val == "developer_appointed":
+                        rep_role = "developer"
+                matter_key = f"{bound_id}:{rep_role}"
+                if matter_key not in lead.disclosed_matters:
+                    parts.append(
+                        f"Hi — just to share upfront, {self.cfg.associate_name} represents the {rep_role} "
+                        "on this unit and confirms all terms directly."
+                    )
+                    lead.disclosed_matters.append(matter_key)
+                    lead.representation_disclosed = True
+
+            parts.append(raw_reply)
+
+            has_fact_tokens = bool(
+                re.search(
+                    r"\$\s*\d|\b\d{3,}\s*(?:sqft|psf|sq\s*ft)\b|\b[1-5]\s*-?\s*bed|\bdistrict\s*\d+|"
+                    r"\b(?:freehold|leasehold|99-?year|999-?year|high floor|mid floor|low floor|mrt|psf)\b",
+                    raw_reply,
+                    re.IGNORECASE,
+                )
+            )
+            if v3_out.get("includes_listing_facts") or has_fact_tokens:
+                footer = (
+                    f"— {self.cfg.associate_name} | CEA {self.cfg.cea_reg_no} | "
+                    f"{self.cfg.associate_phone} | {self.cfg.agency_name} | "
+                    f"Licence {self.cfg.agency_licence_no}"
+                )
+                if footer not in raw_reply:
+                    parts.append(footer)
+
+            final_msg = "\n".join(parts)
+            lead.anchor_quote = lead.anchor_quote or text
+            lead.latest_quote = text
+            if lead.state in (LeadState.NEW, LeadState.CONTACTED):
+                lead.state = LeadState.ENGAGED
+
+            if lead.state == LeadState.ENGAGED and self._select_next_gap_key(lead) == "TPL_QUALIFIED_CLOSE":
+                lead.state = LeadState.QUALIFIED
+                lead.entry_reason = lead.entry_reason or EntryReason.QUALIFIED
+                lead.callback = lead.callback or CallbackMode.PENDING
+                self.send_associate_push(lead.lead_id, self.render_handoff_summary(lead, now))
+
+            lead.v3_history.append(f"User: {text}")
+            lead.v3_history.append(f"Assistant: {raw_reply}")
+            lead.v3_history = lead.v3_history[-12:]
+            lead.turn_count += 1
+            self.transport.send_text(lead.lead_id, final_msg, last_inbound_at=lead.last_lead_message_at, now=now)
+            self.save_lead(lead)
+            return final_msg
+        # === END V3 PROPOSE / DISPOSE CONVERSATIONAL LAYER ===
+
         if not lead.register_locked_formal:
             if DeterministicDetectors.PARTICLES.search(text):
                 lead.casual_streak += 1
@@ -1120,6 +1357,9 @@ class EscalationAndNurtureWorker:
 
 
 def verify_d53_code_coverage() -> None:
+    import ast as _ast
+    import textwrap as _textwrap
+
     engine_src = inspect.getsource(LeadCoordinatorEngine) + inspect.getsource(EscalationAndNurtureWorker)
     for key in OUTBOUND_COPY:
         assert f'"{key}"' in engine_src, f"D53 Coverage Lint FAILED: unused OUTBOUND_COPY key '{key}'"
@@ -1128,6 +1368,23 @@ def verify_d53_code_coverage() -> None:
             assert f"DeterministicDetectors.{attr_name}" in engine_src, (
                 f"D53 Coverage Lint FAILED: unwired detector '{attr_name}'"
             )
+    for cls in (LeadCoordinatorEngine, EscalationAndNurtureWorker):
+        tree = _ast.parse(_textwrap.dedent(inspect.getsource(cls)))
+        defined_attrs = set(dir(cls))
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, _ast.Attribute) and isinstance(tgt.value, _ast.Name) and tgt.value.id == "self":
+                        defined_attrs.add(tgt.attr)
+            elif isinstance(node, _ast.AnnAssign):
+                tgt = node.target
+                if isinstance(tgt, _ast.Attribute) and isinstance(tgt.value, _ast.Name) and tgt.value.id == "self":
+                    defined_attrs.add(tgt.attr)
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Attribute) and isinstance(node.value, _ast.Name) and node.value.id == "self":
+                assert node.attr in defined_attrs, (
+                    f"D137 Identifier Lint FAILED: {cls.__name__} references undefined 'self.{node.attr}'"
+                )
 
 
 if __name__ == "__main__":
