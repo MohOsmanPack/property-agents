@@ -59,7 +59,7 @@ OUTBOUND_COPY: Dict[str, str] = {
         "I'll flag this to {associate_name} to follow up with you directly."
     ),
     "TPL_V3_VERIFY_WITH_ASSOCIATE": (
-        "I've noted that down for {associate_name} to follow up personally — I can't commit to an exact callback time, so feel free to share any extra details here in the meantime."
+        "I've noted that down for {associate_name} to follow up personally (I can't commit to an exact callback time). If you'd like to reach him directly on WhatsApp right now, tap here: https://wa.me/6594228037?text=Hi%20Nas%2C%20following%20up%20from%20Telegram"
     ),
     "TPL_LINT_FALLBACK_ACK": (
         "Thanks for sharing — I've noted this down for {associate_name} to review with you."
@@ -906,7 +906,7 @@ class LeadCoordinatorEngine:
             self._add_flag(lead, "advice", now)
 
         explicit_call_word = bool(re.search(r"\b(call|phone|ring|speak|talk)\b", text, re.IGNORECASE))
-        if plan.intent == "consent" and (lead.last_call_offer_at is not None or lead.callback == CallbackMode.PENDING or explicit_call_word):
+        if plan.intent == "consent" and (getattr(lead, "last_call_offer_at", None) is not None or lead.callback == CallbackMode.PENDING or explicit_call_word):
             lead.callback = CallbackMode.CONSENTED
             lead.entry_reason = lead.entry_reason or EntryReason.CONSENTED
 
