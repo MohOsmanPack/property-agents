@@ -59,7 +59,7 @@ OUTBOUND_COPY: Dict[str, str] = {
         "I'll flag this to {associate_name} to follow up with you directly."
     ),
     "TPL_V3_VERIFY_WITH_ASSOCIATE": (
-        "Let me check directly with {associate_name} to confirm the latest details for you — are you looking at a particular area or bedroom size?"
+        "I've noted that down for {associate_name} to follow up personally — I can't commit to an exact callback time, so feel free to share any extra details here in the meantime."
     ),
     "TPL_LINT_FALLBACK_ACK": (
         "Thanks for sharing — I've noted this down for {associate_name} to review with you."
