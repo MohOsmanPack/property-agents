@@ -1,0 +1,84 @@
+{
+  "cache_version": 1,
+  "listings": [
+    {
+      "listing_id": "SG-101",
+      "aliases": [
+        "tampines-4rm",
+        "blk-888-tampines"
+      ],
+      "salesperson_name": "Marcus Tan",
+      "cea_reg_no": "R012345A",
+      "contact_number": "+65 9123 4567",
+      "agency_name": "PropNex Realty",
+      "agency_licence_no": "L3008022J",
+      "listing_category": "resale",
+      "transaction_type": "sale",
+      "representation": "seller",
+      "status": "available",
+      "freshness_tier": "dynamic",
+      "verified_at": "2026-12-28T18:15:18.189276+08:00",
+      "title": "Tampines St 83 4-Room HDB",
+      "asking_price": 680000,
+      "psf": 680,
+      "sqft": 1000,
+      "bedrooms": 3,
+      "tenure": "99-year",
+      "district": "District 18"
+    },
+    {
+      "listing_id": "SG-102",
+      "aliases": [
+        "bishan-sky-3br"
+      ],
+      "salesperson_name": "Marcus Tan",
+      "cea_reg_no": "R012345A",
+      "contact_number": "+65 9123 4567",
+      "agency_name": "PropNex Realty",
+      "agency_licence_no": "L3008022J",
+      "listing_category": "resale",
+      "transaction_type": "rent",
+      "representation": "landlord",
+      "status": "available",
+      "freshness_tier": "semi_dynamic",
+      "verified_at": "2026-12-28T18:15:18.189276+08:00",
+      "title": "Bishan 3-Bedroom Condo",
+      "asking_rent": 5200,
+      "psf": 5,
+      "sqft": 1055,
+      "bedrooms": 3,
+      "tenure": "99-year",
+      "district": "District 20"
+    },
+    {
+      "listing_id": "SG-103",
+      "aliases": [
+        "meyer-coast-2br"
+      ],
+      "salesperson_name": "Marcus Tan",
+      "cea_reg_no": "R012345A",
+      "contact_number": "+65 9123 4567",
+      "agency_name": "PropNex Realty",
+      "agency_licence_no": "L3008022J",
+      "listing_category": "new_launch",
+      "transaction_type": "sale",
+      "representation": "developer_appointed",
+      "status": "available",
+      "project_status": "launched",
+      "approval_for_sale_verified": true,
+      "street_name": "Meyer Road",
+      "lease_commencement_date": "2025-01-01",
+      "lease_term": "Freehold",
+      "top_csc_status": "Estimated TOP Q4 2028",
+      "freshness_tier": "dynamic",
+      "verified_at": "2026-12-28T18:15:18.189276+08:00",
+      "title": "Meyer Coast 2-Bedroom Residence",
+      "indicative_from_price": 2180000,
+      "psf": 2850,
+      "sqft": 764,
+      "bedrooms": 2,
+      "tenure": "Freehold",
+      "district": "District 15"
+    }
+  ]
+}

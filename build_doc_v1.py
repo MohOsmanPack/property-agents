@@ -898,7 +898,8 @@ class LeadCoordinatorEngine:
         if is_advice:
             self._add_flag(lead, "advice", now)
 
-        if plan.intent == "consent":
+        explicit_call_word = bool(re.search(r"\b(call|phone|ring|speak|talk)\b", text, re.IGNORECASE))
+        if plan.intent == "consent" and (lead.last_call_offer_at is not None or lead.callback == CallbackMode.PENDING or explicit_call_word):
             lead.callback = CallbackMode.CONSENTED
             lead.entry_reason = lead.entry_reason or EntryReason.CONSENTED
 
@@ -1017,7 +1018,12 @@ class LeadCoordinatorEngine:
             self.save_lead(lead)
             return reply
 
-        if plan.intent == "nurture_only":
+        explicit_nurture_re = re.search(
+            r"\b(no calls?|don't call|do not call|just browsing|just looking|monthly updates?|updates? only|not ready for a call)\b",
+            text,
+            re.IGNORECASE,
+        )
+        if plan.intent == "nurture_only" and explicit_nurture_re:
             lead.state = LeadState.NURTURE_ONLY
             lead.callback = CallbackMode.DEFERRED_BY_LEAD
             lead.next_nurture_at = now + timedelta(days=30)
@@ -1064,7 +1070,7 @@ class LeadCoordinatorEngine:
             and not is_negotiation
             and not is_advice
             and plan.intent not in ("nurture_only", "consent")
-            and lead.state not in (LeadState.DEAD, LeadState.MANUAL_OWNED, LeadState.AWAITING_ASSOCIATE)
+            and lead.state not in (LeadState.DEAD, LeadState.MANUAL_OWNED)
         ):
             active_catalog = self.catalog or self.listings or {}
             cat_lines: List[str] = []

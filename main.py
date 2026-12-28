@@ -124,8 +124,13 @@ class LiveTelegramBotTransport:
 
 
 class TurnPlanSchema(BaseModel):
-    intent: Literal["qualify", "consent", "nurture_only", "live_request"] = Field(
-        description="Primary conversational intent."
+    intent: Literal["chat", "qualify", "consent", "nurture_only", "live_request"] = Field(
+        description=(
+            "Primary conversational intent: use 'chat' for greetings, small talk, or acknowledgments "
+            "('hi', 'how are you', 'all good', 'thanks'); 'nurture_only' ONLY if the user explicitly "
+            "asks for no calls or just monthly updates; 'consent' ONLY if explicitly agreeing to a phone call or callback (never for a bare 'yes' answering a property question); 'live_request' "
+            "only if demanding an immediate live call; 'qualify' for property search/sale details."
+        )
     )
     role_hint: Optional[Literal["BUY", "SELL", "DUAL"]] = Field(default=None)
     extracted_area: Optional[str] = Field(default=None)
