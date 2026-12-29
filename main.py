@@ -522,7 +522,7 @@ async def telegram_webhook(
                 f"• *Latest Message:* {text}\n"
                 f"• *Bot Reply:* {reply}"
             )
-            notify_associate_telegram(_alert_msg)
+            push_to_associate(lead.lead_id, _alert_msg)
 
     return {
         "ok": True,
